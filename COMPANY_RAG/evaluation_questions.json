@@ -1,0 +1,163 @@
+[
+  {
+    "id": "E01",
+    "question": "What was Adobe's total revenue in fiscal year 2022?",
+    "company": "ADOBE",
+    "year": 2022,
+    "expected_value": "17606",
+    "expected_unit": "million",
+    "source_item": "Item 8 - Financial Statements",
+    "query_type": "metric",
+    "tolerance_pct": 0.5
+  },
+  {
+    "id": "E02",
+    "question": "What was Adobe's total revenue in fiscal year 2021?",
+    "company": "ADOBE",
+    "year": 2021,
+    "expected_value": "15785",
+    "expected_unit": "million",
+    "source_item": "Item 8 - Financial Statements",
+    "query_type": "metric",
+    "tolerance_pct": 0.5
+  },
+  {
+    "id": "E03",
+    "question": "What was Amazon's net sales in fiscal year 2022?",
+    "company": "AMAZON",
+    "year": 2022,
+    "expected_value": "513983",
+    "expected_unit": "million",
+    "source_item": "Item 8 - Financial Statements",
+    "query_type": "metric",
+    "tolerance_pct": 0.5
+  },
+  {
+    "id": "E04",
+    "question": "What was Amazon's net sales in fiscal year 2021?",
+    "company": "AMAZON",
+    "year": 2021,
+    "expected_value": "469822",
+    "expected_unit": "million",
+    "source_item": "Item 8 - Financial Statements",
+    "query_type": "metric",
+    "tolerance_pct": 0.5
+  },
+  {
+    "id": "E05",
+    "question": "What was Adobe's net income in fiscal year 2022?",
+    "company": "ADOBE",
+    "year": 2022,
+    "expected_value": "4756",
+    "expected_unit": "million",
+    "source_item": "Item 8 - Financial Statements",
+    "query_type": "metric",
+    "tolerance_pct": 0.5
+  },
+  {
+    "id": "E06",
+    "question": "What was Amazon's net income in fiscal year 2021?",
+    "company": "AMAZON",
+    "year": 2021,
+    "expected_value": "33364",
+    "expected_unit": "million",
+    "source_item": "Item 8 - Financial Statements",
+    "query_type": "metric",
+    "tolerance_pct": 0.5
+  },
+  {
+    "id": "E07",
+    "question": "What was Adobe's gross profit margin in fiscal 2022?",
+    "company": "ADOBE",
+    "year": 2022,
+    "expected_value": "88",
+    "expected_unit": "percent",
+    "source_item": "Item 8 - Financial Statements",
+    "query_type": "ratio",
+    "tolerance_pct": 2.0
+  },
+  {
+    "id": "E08",
+    "question": "What percentage of Amazon's revenue came from AWS in 2022?",
+    "company": "AMAZON",
+    "year": 2022,
+    "expected_value": "15.6",
+    "expected_unit": "percent",
+    "source_item": "Item 8 - Financial Statements",
+    "query_type": "ratio",
+    "tolerance_pct": 1.0
+  },
+  {
+    "id": "E09",
+    "question": "Calculate Adobe's revenue growth from fiscal 2021 to fiscal 2022.",
+    "company": "ADOBE",
+    "years": [2021, 2022],
+    "expected_value": "11.5",
+    "expected_unit": "percent",
+    "source_item": "Item 8 - Financial Statements",
+    "query_type": "comparison",
+    "tolerance_pct": 2.0
+  },
+  {
+    "id": "E10",
+    "question": "Calculate Amazon's net sales growth from 2021 to 2022.",
+    "company": "AMAZON",
+    "years": [2021, 2022],
+    "expected_value": "9.4",
+    "expected_unit": "percent",
+    "source_item": "Item 8 - Financial Statements",
+    "query_type": "comparison",
+    "tolerance_pct": 2.0
+  },
+  {
+    "id": "E11",
+    "question": "What are Adobe's main risk factors?",
+    "company": "ADOBE",
+    "year": 2022,
+    "expected_keywords": ["cybersecurity", "competition", "acquisition", "Figma", "macroeconomic"],
+    "source_item": "Item 1A - Risk Factors",
+    "query_type": "fact"
+  },
+  {
+    "id": "E12",
+    "question": "How many employees does Amazon have in 2022?",
+    "company": "AMAZON",
+    "year": 2022,
+    "expected_value": "1541000",
+    "expected_unit": "count",
+    "source_item": "Item 1 - Business",
+    "query_type": "metric",
+    "tolerance_pct": 1.0
+  },
+  {
+    "id": "E13",
+    "question": "What was Amazon's total assets as of December 2022?",
+    "company": "AMAZON",
+    "year": 2022,
+    "expected_value": "462675",
+    "expected_unit": "million",
+    "source_item": "Item 8 - Financial Statements",
+    "query_type": "metric",
+    "tolerance_pct": 0.5
+  },
+  {
+    "id": "E14",
+    "question": "What was Adobe's operating income in fiscal 2022?",
+    "company": "ADOBE",
+    "year": 2022,
+    "expected_value": "6098",
+    "expected_unit": "million",
+    "source_item": "Item 8 - Financial Statements",
+    "query_type": "metric",
+    "tolerance_pct": 0.5
+  },
+  {
+    "id": "E15",
+    "question": "What does Adobe's MD&A say about revenue trends in 2022?",
+    "company": "ADOBE",
+    "year": 2022,
+    "expected_keywords": ["Creative Cloud", "Digital Media", "subscription", "growth"],
+    "source_item": "Item 7 - MD&A",
+    "query_type": "fact"
+  }
+]

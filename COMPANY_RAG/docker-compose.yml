@@ -1,0 +1,21 @@
+services:
+  finance-rag-api:
+    build: .
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      PDFS_DIR: /app/pdfs
+      LOG_LEVEL: INFO
+      APP_VERSION: "0.1.0"
+      RERANKER_ENABLED: "false"
+      RERANKER_LOCAL_FILES_ONLY: "true"
+    volumes:
+      - ./pdfs:/app/pdfs
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health').read()"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s

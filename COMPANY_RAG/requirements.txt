@@ -1,0 +1,11 @@
+openai
+pdfplumber
+faiss-cpu
+sentence-transformers
+numpy
+python-dotenv
+fastapi
+uvicorn[standard]
+ipywidgets
+ipykernel
+jupyterlab

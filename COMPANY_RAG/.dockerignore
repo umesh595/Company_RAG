@@ -1,0 +1,10 @@
+.env
+.env.*
+!.env.example
+__pycache__/
+*.py[cod]
+pdfs/.cache/
+.git/
+.claude/
+.ipynb_checkpoints/
+*.log
