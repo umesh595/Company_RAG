@@ -51,6 +51,7 @@ class CompareRequest(BaseModel):
 
 
 class Source(BaseModel):
+    chunk_id: str
     company: str
     year: int
     doc_type: str
@@ -99,6 +100,7 @@ def _source_from_chunk(chunk: Chunk, include_context: bool) -> Source:
         text = chunk.full_text.replace("\n", " ").strip()
         preview = text[:1000]
     return Source(
+        chunk_id=chunk.stable_id,
         company=chunk.company,
         year=chunk.year,
         doc_type=chunk.doc_type,
@@ -182,7 +184,7 @@ async def query(payload: QueryRequest) -> QueryResponse:
         route = engine.explain_routing(payload.query)
     except Exception as exc:
         _log.exception("query failed", extra={"request_id": "-"})
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        raise HTTPException(status_code=500, detail="Query failed.") from exc
 
     return QueryResponse(
         answer=answer,
@@ -205,7 +207,7 @@ async def compare(payload: CompareRequest) -> CompareResponse:
         )
     except Exception as exc:
         _log.exception("compare failed", extra={"request_id": "-"})
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        raise HTTPException(status_code=500, detail="Compare failed.") from exc
     return CompareResponse(
         results=results,
         latency_ms=int((time.perf_counter() - start) * 1000),
@@ -215,13 +217,17 @@ async def compare(payload: CompareRequest) -> CompareResponse:
 @app.post("/v1/retrieve", response_model=List[Source])
 async def retrieve(payload: QueryRequest) -> List[Source]:
     engine = await run_in_threadpool(_load_engine)
-    chunks = await run_in_threadpool(
-        engine.retrieve,
-        payload.query,
-        payload.company,
-        payload.year,
-        payload.top_k,
-    )
+    try:
+        chunks = await run_in_threadpool(
+            engine.retrieve,
+            payload.query,
+            payload.company,
+            payload.year,
+            payload.top_k,
+        )
+    except Exception as exc:
+        _log.exception("retrieve failed", extra={"request_id": "-"})
+        raise HTTPException(status_code=500, detail="Retrieve failed.") from exc
     return [_source_from_chunk(c, include_context=True) for c in chunks]
 
 

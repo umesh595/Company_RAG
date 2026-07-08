@@ -61,11 +61,51 @@ except ImportError:
 _log = logging.getLogger(__name__)
 
 
+class _StartupNoiseFilter(logging.Filter):
+    _NOISY_MESSAGES = (
+        "Could not load library with AVX2 support",
+        "No module named 'faiss.swigfaiss_avx2'",
+        "No device provided, using cpu",
+        "No modules.json found for",
+    )
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        message = record.getMessage()
+        return not any(noisy in message for noisy in self._NOISY_MESSAGES)
+
+
+def _configure_third_party_logging() -> None:
+    """Keep startup readable while preserving real warnings/errors."""
+    startup_filter = _StartupNoiseFilter()
+    root_logger = logging.getLogger()
+    root_logger.addFilter(startup_filter)
+    for handler in root_logger.handlers:
+        handler.addFilter(startup_filter)
+    for logger_name in (
+        "faiss",
+        "faiss.loader",
+        "sentence_transformers",
+        "sentence_transformers.SentenceTransformer",
+        "sentence_transformers.cross_encoder.CrossEncoder",
+    ):
+        logger = logging.getLogger(logger_name)
+        logger.setLevel(logging.WARNING)
+        logger.addFilter(startup_filter)
+
+
+def _model_device() -> str:
+    """Explicit device avoids noisy auto-device logs; set MODEL_DEVICE=cuda to use GPU."""
+    return os.getenv("MODEL_DEVICE", "cpu")
+
+
 def _env_bool(name: str, default: bool) -> bool:
     value = os.getenv(name)
     if value is None:
         return default
     return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+_configure_third_party_logging()
 
 # â”€â”€ PDF URLs â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
@@ -75,6 +115,10 @@ PDF_URLS: Dict[str, str] = {
     "AMAZON_2022_10K.pdf": "https://raw.githubusercontent.com/patronus-ai/financebench/main/pdfs/AMAZON_2022_10K.pdf",
     "AMAZON_2021_10K.pdf": "https://raw.githubusercontent.com/patronus-ai/financebench/main/pdfs/AMAZON_2021_10K.pdf",
 }
+
+CACHE_SCHEMA_VERSION = "2026-07-06.4"
+SECTION_CHUNK_MAX_CHARS = 3_500
+SECTION_CHUNK_OVERLAP_CHARS = 450
 
 # â”€â”€ Generic PDF filename parser â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
@@ -213,9 +257,11 @@ _QUERY_SYNONYMS: List[Tuple[str, str]] = [
 class Config:
     top_k: int = 5
     openai_model: str = "gpt-4.1-mini"
+    groq_model: str = "llama-3.3-70b-versatile"
     bm25_k1: float = 1.5
     bm25_b: float = 0.75
     embed_model: str = "all-MiniLM-L6-v2"
+    faiss_enabled: bool = True
     max_context_chars: int = 12_000
     reranker_enabled: bool = True
     reranker_model: str = "BAAI/bge-reranker-large"
@@ -227,9 +273,11 @@ class Config:
         return cls(
             top_k=int(os.getenv("TOP_K", 5)),
             openai_model=os.getenv("OPENAI_MODEL", "gpt-4.1-mini"),
+            groq_model=os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"),
             bm25_k1=float(os.getenv("BM25_K1", 1.5)),
             bm25_b=float(os.getenv("BM25_B", 0.75)),
             embed_model=os.getenv("EMBED_MODEL", "all-MiniLM-L6-v2"),
+            faiss_enabled=_env_bool("FAISS_ENABLED", True),
             max_context_chars=int(os.getenv("MAX_CONTEXT_CHARS", 12_000)),
             reranker_enabled=_env_bool("RERANKER_ENABLED", True),
             reranker_model=os.getenv("RERANKER_MODEL", "BAAI/bge-reranker-large"),
@@ -243,42 +291,83 @@ class Config:
 
 class LLMClient:
     """
-    Wraps OpenAI (or Groq via the OpenAI-compatible endpoint) with
-    exponential back-off retry for transient errors only.
+    Wraps OpenAI with Groq as an OpenAI-compatible fallback.
 
-    Auth errors (401) and bad requests (400) fail immediately.
-    Only RateLimitError, APIConnectionError, and APITimeoutError trigger back-off.
-
-    Provider auto-detection: OPENAI_API_KEY takes precedence over GROQ_API_KEY.
+    Provider order:
+      1. OPENAI_API_KEY + OPENAI_MODEL
+      2. GROQ_API_KEY + GROQ_MODEL
     Set neither to run in context-only mode (no LLM calls).
     """
 
     def __init__(self, config: Config):
         self.config = config
         self.provider = "none"
-        self._client = None
+        self._providers: List[Dict[str, Any]] = []
+        self._disabled_providers: Set[str] = set()
         self._retryable: tuple = (Exception,)
+        self._fallbackable: tuple = (Exception,)
         self._init_client()
 
     def _init_client(self) -> None:
         try:
-            from openai import OpenAI, RateLimitError, APIConnectionError, APITimeoutError
+            from openai import (
+                OpenAI,
+                APIConnectionError,
+                APIStatusError,
+                APITimeoutError,
+                AuthenticationError,
+                PermissionDeniedError,
+                RateLimitError,
+            )
             self._retryable = (RateLimitError, APIConnectionError, APITimeoutError)
+            self._fallbackable = (
+                RateLimitError,
+                APIConnectionError,
+                APITimeoutError,
+                APIStatusError,
+                AuthenticationError,
+                PermissionDeniedError,
+            )
             if os.getenv("OPENAI_API_KEY"):
-                self._client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
-                self.provider = "openai"
-            elif os.getenv("GROQ_API_KEY"):
-                self._client = OpenAI(
-                    api_key=os.getenv("GROQ_API_KEY"),
-                    base_url="https://api.groq.com/openai/v1",
-                )
-                self.provider = "groq"
+                self._providers.append({
+                    "name": "openai",
+                    "client": OpenAI(api_key=os.getenv("OPENAI_API_KEY")),
+                    "model": self.config.openai_model,
+                })
+            if os.getenv("GROQ_API_KEY"):
+                self._providers.append({
+                    "name": "groq",
+                    "client": OpenAI(
+                        api_key=os.getenv("GROQ_API_KEY"),
+                        base_url="https://api.groq.com/openai/v1",
+                    ),
+                    "model": self.config.groq_model,
+                })
+            if self._providers:
+                self.provider = self._providers[0]["name"]
         except ImportError as exc:
             _log.debug("OpenAI-compatible client package is not installed: %s", exc)
 
     @property
     def available(self) -> bool:
-        return self._client is not None
+        return bool(self._providers)
+
+    @staticmethod
+    def _is_provider_failure(exc: Exception) -> bool:
+        message = str(exc).lower()
+        fallback_markers = (
+            "insufficient_quota",
+            "exceeded your current quota",
+            "billing",
+            "rate limit",
+            "quota",
+            "authentication",
+            "api key",
+            "permission",
+            "timeout",
+            "connection",
+        )
+        return any(marker in message for marker in fallback_markers)
 
     def call(
         self,
@@ -290,19 +379,57 @@ class LLMClient:
     ) -> Optional[Any]:
         if not self.available:
             return None
-        for attempt in range(retries):
-            try:
-                return self._client.chat.completions.create(
-                    model=model or self.config.openai_model,
-                    messages=messages,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                )
-            except self._retryable:
-                if attempt < retries - 1:
-                    time.sleep(2 ** attempt)
-                else:
+
+        last_error: Optional[Exception] = None
+        for provider_idx, provider in enumerate(self._providers):
+            provider_name = provider["name"]
+            if provider_name in self._disabled_providers:
+                continue
+            provider_model = model if model and provider_name == "openai" else provider["model"]
+            for attempt in range(retries):
+                try:
+                    resp = provider["client"].chat.completions.create(
+                        model=provider_model,
+                        messages=messages,
+                        max_tokens=max_tokens,
+                        temperature=temperature,
+                    )
+                    if self.provider != provider_name:
+                        _log.info("LLM provider switched to %s", provider_name)
+                    self.provider = provider_name
+                    return resp
+                except self._retryable as exc:
+                    last_error = exc
+                    if self._is_provider_failure(exc):
+                        self._disabled_providers.add(provider_name)
+                    if attempt < retries - 1 and provider_idx == len(self._providers) - 1:
+                        time.sleep(2 ** attempt)
+                        continue
+                    break
+                except self._fallbackable as exc:
+                    last_error = exc
+                    if self._is_provider_failure(exc):
+                        self._disabled_providers.add(provider_name)
+                    break
+                except Exception as exc:
+                    last_error = exc
+                    if provider_idx < len(self._providers) - 1 and self._is_provider_failure(exc):
+                        self._disabled_providers.add(provider_name)
+                        break
                     raise
+
+            if provider_idx < len(self._providers) - 1:
+                _log.warning(
+                    "LLM provider %s failed (%s); trying %s",
+                    provider_name,
+                    last_error,
+                    self._providers[provider_idx + 1]["name"],
+                )
+                continue
+
+        if last_error is not None:
+            raise last_error
+        return None
 
 
 # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
@@ -320,6 +447,7 @@ class Chunk:
     chunk_type: str   # "page" | "section" | "table"
     text:       str
     tables:     List[str] = field(default_factory=list)  # extracted table strings
+    chunk_id:   str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -330,6 +458,7 @@ class Chunk:
             "section":    self.section,
             "chunk_type": self.chunk_type,
             "text":       self.text,
+            "chunk_id":   self.stable_id,
         }
 
     @property
@@ -338,6 +467,17 @@ class Chunk:
         parts = [self.text]
         parts.extend(self.tables)
         return "\n\n".join(p for p in parts if p.strip())
+
+    @property
+    def stable_id(self) -> str:
+        """Stable chunk identifier used for cache fingerprints and deduping."""
+        if self.chunk_id:
+            return self.chunk_id
+        raw = (
+            f"{self.company}|{self.year}|{self.doc_type}|{self.page}|"
+            f"{self.section}|{self.chunk_type}|{self.full_text[:500]}"
+        )
+        return hashlib.sha1(raw.encode("utf-8", errors="ignore")).hexdigest()
 
 
 # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
@@ -360,7 +500,7 @@ class PDFParser:
             self._available = True
         except ImportError:
             self._available = False
-            _log.warning("pdfplumber not installed â€” PDF parsing disabled.")
+            _log.warning("pdfplumber not installed - PDF parsing disabled.")
 
     def parse(self, pdf_path: Path, company: str, year: int, doc_type: str = "PDF") -> List[Chunk]:
         """Return page_chunks + section_chunks + table_chunks for one PDF."""
@@ -375,9 +515,9 @@ class PDFParser:
 
         # Track current section while scanning pages
         current_section = "Preamble"
-        section_pages: Dict[str, List[str]] = {}  # section -> [text, ...]
+        section_pages: Dict[str, List[Tuple[int, str]]] = {}  # section -> [(page, text), ...]
 
-        _log.info("Parsing %s %d â€” %s", company, year, pdf_path.name)
+        _log.info("Parsing %s %d - %s", company, year, pdf_path.name)
 
         with pdfplumber.open(str(pdf_path)) as pdf:
             total = len(pdf.pages)
@@ -408,6 +548,10 @@ class PDFParser:
                                 section=current_section,
                                 chunk_type="table",
                                 text=md,
+                                chunk_id=self._make_chunk_id(
+                                    company, year, doc_type, page_num,
+                                    current_section, "table", md,
+                                ),
                             ))
                 except Exception as exc:
                     _log.debug("Table extraction failed for %s page %s: %s", pdf_path.name, page_num, exc)
@@ -421,30 +565,26 @@ class PDFParser:
                     section=current_section,
                     chunk_type="page",
                     text=raw_text,
+                    chunk_id=self._make_chunk_id(
+                        company, year, doc_type, page_num,
+                        current_section, "page", raw_text,
+                    ),
                 )
                 page_chunks.append(pc)
 
                 # Accumulate for section chunking
                 if current_section not in section_pages:
                     section_pages[current_section] = []
-                section_pages[current_section].append(raw_text)
+                if raw_text.strip():
+                    section_pages[current_section].append((page_num, raw_text))
 
-        # Build section chunks â€” merge all pages of the same section
-        for section, texts in section_pages.items():
-            merged_text = "\n\n".join(t for t in texts if t.strip())
-            first_page = next(
-                (pc.page for pc in page_chunks if pc.section == section), 1
+        # Build bounded hierarchical section chunks. Page/table chunks preserve
+        # exact evidence; these smaller section windows preserve broader context
+        # without embedding one oversized Item section.
+        for section, page_texts in section_pages.items():
+            section_chunks.extend(
+                self._build_section_chunks(company, year, doc_type, section, page_texts)
             )
-            sc = Chunk(
-                company=company,
-                year=year,
-                doc_type=doc_type,
-                page=first_page,
-                section=section,
-                chunk_type="section",
-                text=merged_text,
-            )
-            section_chunks.append(sc)
 
         _log.info(
             "  -> %d page chunks, %d section chunks, %d table chunks",
@@ -463,6 +603,109 @@ class PDFParser:
         for row in table[1:]:
             rows.append(" | ".join(str(c or "").strip() for c in row))
         return "\n".join([header, separator] + rows)
+
+    @staticmethod
+    def _make_chunk_id(
+        company: str,
+        year: int,
+        doc_type: str,
+        page: int,
+        section: str,
+        chunk_type: str,
+        text: str,
+        ordinal: int = 0,
+    ) -> str:
+        digest = hashlib.sha1(text.encode("utf-8", errors="ignore")).hexdigest()[:16]
+        raw = f"{company}|{year}|{doc_type}|{page}|{section}|{chunk_type}|{ordinal}|{digest}"
+        return hashlib.sha1(raw.encode("utf-8", errors="ignore")).hexdigest()
+
+    @classmethod
+    def _build_section_chunks(
+        cls,
+        company: str,
+        year: int,
+        doc_type: str,
+        section: str,
+        page_texts: List[Tuple[int, str]],
+    ) -> List[Chunk]:
+        chunks: List[Chunk] = []
+        current_parts: List[str] = []
+        current_start_page = page_texts[0][0] if page_texts else 1
+        current_len = 0
+        ordinal = 0
+
+        def flush() -> None:
+            nonlocal current_parts, current_start_page, current_len, ordinal
+            text = "\n\n".join(p.strip() for p in current_parts if p.strip())
+            if not text:
+                return
+            start = 0
+            step = max(1, SECTION_CHUNK_MAX_CHARS - SECTION_CHUNK_OVERLAP_CHARS)
+            while start < len(text):
+                segment = text[start:start + SECTION_CHUNK_MAX_CHARS].strip()
+                if segment:
+                    ordinal += 1
+                    chunks.append(Chunk(
+                        company=company,
+                        year=year,
+                        doc_type=doc_type,
+                        page=current_start_page,
+                        section=section,
+                        chunk_type="section",
+                        text=segment,
+                        chunk_id=cls._make_chunk_id(
+                            company, year, doc_type, current_start_page,
+                            section, "section", segment, ordinal,
+                        ),
+                    ))
+                if start + SECTION_CHUNK_MAX_CHARS >= len(text):
+                    break
+                start += step
+
+            overlap = text[-SECTION_CHUNK_OVERLAP_CHARS:].strip()
+            current_parts = [overlap] if overlap else []
+            current_len = len(overlap)
+
+        for page_num, raw_text in page_texts:
+            paragraphs = [p.strip() for p in re.split(r"\n\s*\n", raw_text) if p.strip()]
+            if not paragraphs:
+                paragraphs = [raw_text.strip()] if raw_text.strip() else []
+            for para in paragraphs:
+                if current_len == 0:
+                    current_start_page = page_num
+
+                while len(para) > SECTION_CHUNK_MAX_CHARS:
+                    room = SECTION_CHUNK_MAX_CHARS - current_len
+                    if room < 500:
+                        flush()
+                        room = SECTION_CHUNK_MAX_CHARS - current_len
+                        current_start_page = page_num
+                    current_parts.append(para[:room])
+                    current_len += len(para[:room])
+                    flush()
+                    para = para[room - SECTION_CHUNK_OVERLAP_CHARS:]
+
+                if current_len and current_len + len(para) + 2 > SECTION_CHUNK_MAX_CHARS:
+                    flush()
+                    current_start_page = page_num
+                while current_len + len(para) + 2 > SECTION_CHUNK_MAX_CHARS and len(para) > 500:
+                    room = max(1, SECTION_CHUNK_MAX_CHARS - current_len)
+                    current_parts.append(para[:room])
+                    current_len += len(para[:room])
+                    flush()
+                    current_start_page = page_num
+                    next_start = max(0, room - SECTION_CHUNK_OVERLAP_CHARS)
+                    if next_start == 0 and room >= len(para):
+                        para = ""
+                        break
+                    para = para[next_start:]
+                if not para:
+                    continue
+                current_parts.append(para)
+                current_len += len(para) + 2
+
+        flush()
+        return chunks
 
     @staticmethod
     def _detect_section(text: str) -> Optional[str]:
@@ -504,8 +747,15 @@ class CacheManager:
 
     def _chunk_key(self, pdf_path: Path) -> str:
         stat = pdf_path.stat()
-        raw  = f"{pdf_path.name}:{stat.st_size}:{int(stat.st_mtime)}"
-        return hashlib.md5(raw.encode()).hexdigest()
+        digest = hashlib.sha256()
+        with open(pdf_path, "rb") as fh:
+            for block in iter(lambda: fh.read(1024 * 1024), b""):
+                digest.update(block)
+        raw = (
+            f"{CACHE_SCHEMA_VERSION}:{pdf_path.name}:{stat.st_size}:"
+            f"{stat.st_mtime_ns}:{digest.hexdigest()}"
+        )
+        return hashlib.sha256(raw.encode()).hexdigest()
 
     def _chunk_path(self, pdf_path: Path) -> Path:
         return self._dir / f"chunks_{self._chunk_key(pdf_path)}.pkl"
@@ -518,10 +768,10 @@ class CacheManager:
         try:
             with open(cp, "rb") as fh:
                 chunks: List[Chunk] = pickle.load(fh)
-            _log.info("Cache hit  : %d chunks â† %s", len(chunks), cp.name)
+            _log.info("Cache hit  : %d chunks <- %s", len(chunks), cp.name)
             return chunks
         except Exception as exc:
-            _log.warning("Cache read failed (%s) â€” will re-parse: %s", cp.name, exc)
+            _log.warning("Cache read failed (%s) - will re-parse: %s", cp.name, exc)
             try:
                 cp.unlink()
             except OSError as unlink_exc:
@@ -534,18 +784,21 @@ class CacheManager:
         try:
             with open(cp, "wb") as fh:
                 pickle.dump(chunks, fh, protocol=pickle.HIGHEST_PROTOCOL)
-            _log.info("Cache write: %d chunks â†’ %s", len(chunks), cp.name)
+            _log.info("Cache write: %d chunks -> %s", len(chunks), cp.name)
         except Exception as exc:
             _log.warning("Cache write failed: %s", exc)
 
     # â”€â”€ FAISS index cache â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
-    def faiss_key(self, chunks: List[Chunk]) -> str:
-        """Stable key: sorted (company, year, chunk_count) triples."""
-        from collections import Counter as _Ctr
-        counts = _Ctr((c.company, c.year) for c in chunks)
-        parts  = sorted(f"{co}:{yr}:{n}" for (co, yr), n in counts.items())
-        return hashlib.md5("|".join(parts).encode()).hexdigest()
+    def faiss_key(self, chunks: List[Chunk], embed_model: str = "") -> str:
+        """Stable key over chunk identity, text fingerprints, and embed config."""
+        digest = hashlib.sha256()
+        digest.update(CACHE_SCHEMA_VERSION.encode())
+        digest.update(embed_model.encode("utf-8", errors="ignore"))
+        for c in chunks:
+            digest.update(c.stable_id.encode("utf-8", errors="ignore"))
+            digest.update(hashlib.sha1(c.full_text.encode("utf-8", errors="ignore")).digest())
+        return digest.hexdigest()
 
     def _faiss_path(self, key: str) -> Path:
         return self._dir / f"faiss_{key}.idx"
@@ -558,7 +811,7 @@ class CacheManager:
         try:
             import faiss  # type: ignore
             idx = faiss.read_index(str(cp))
-            _log.info("Cache hit  : FAISS %d vectors â† %s", idx.ntotal, cp.name)
+            _log.info("Cache hit  : FAISS %d vectors <- %s", idx.ntotal, cp.name)
             return idx
         except Exception as exc:
             _log.warning("FAISS cache read failed: %s", exc)
@@ -574,7 +827,7 @@ class CacheManager:
         try:
             import faiss  # type: ignore
             faiss.write_index(index, str(cp))
-            _log.info("Cache write: FAISS â†’ %s", cp.name)
+            _log.info("Cache write: FAISS -> %s", cp.name)
         except Exception as exc:
             _log.warning("FAISS cache write failed: %s", exc)
 
@@ -659,8 +912,19 @@ class BM25Index:
 
     def _tokenize(self, text: str) -> List[str]:
         text = re.sub(r"[^\w\s$%.,]", " ", text.lower())
-        tokens = text.split()
-        return [t for t in tokens if t not in self._STOP and len(t) > 1]
+        raw_tokens = text.split()
+        tokens: List[str] = []
+        for tok in raw_tokens:
+            cleaned = tok.strip(".,;:()[]{}")
+            if not cleaned or cleaned in self._STOP or len(cleaned) <= 1:
+                continue
+            tokens.append(cleaned)
+            if re.search(r"\d", cleaned):
+                normalized = re.sub(r"[$,%]", "", cleaned).replace(",", "")
+                normalized = normalized.strip(".")
+                if normalized and normalized != cleaned:
+                    tokens.append(normalized)
+        return tokens
 
 
 # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
@@ -679,6 +943,7 @@ class FAISSIndex:
         self.available = False
         self._model    = None
         self._index    = None
+        self.model_name = model_name
         self.chunks:   List[Chunk] = []
         self._try_load(model_name)
 
@@ -687,9 +952,13 @@ class FAISSIndex:
             from sentence_transformers import SentenceTransformer
             import faiss  # noqa: F401
             try:
-                self._model = SentenceTransformer(model_name, local_files_only=True)
+                self._model = SentenceTransformer(
+                    model_name,
+                    local_files_only=True,
+                    device=_model_device(),
+                )
             except Exception:
-                self._model = SentenceTransformer(model_name)
+                self._model = SentenceTransformer(model_name, device=_model_device())
             self.available = True
         except Exception as e:
             _log.warning("FAISS/sentence-transformers not available: %s", e)
@@ -704,10 +973,13 @@ class FAISSIndex:
         import faiss
 
         self.chunks = chunks
+        if not chunks:
+            self._index = None
+            return
 
         # Try loading a previously built index from disk
         if cache is not None:
-            key = cache.faiss_key(chunks)
+            key = cache.faiss_key(chunks, self.model_name)
             cached_idx = cache.load_faiss(key)
             if cached_idx is not None and cached_idx.ntotal == len(chunks):
                 self._index = cached_idx
@@ -730,6 +1002,7 @@ class FAISSIndex:
     def search(self, query: str, top_k: int = 5) -> List[Tuple[float, Chunk]]:
         if not self.available or self._index is None:
             return []
+        top_k = min(max(top_k, 1), len(self.chunks))
         emb = self._model.encode([query], normalize_embeddings=True)
         emb = np.array(emb, dtype="float32")
         dists, idxs = self._index.search(emb, top_k)
@@ -743,6 +1016,26 @@ class FAISSIndex:
 # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
 # Layer 4 â€” Cross-Encoder Reranker
 # â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+
+class DisabledFAISSIndex:
+    """No-op semantic index for low-latency local runs."""
+
+    available = False
+
+    def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+        self.chunks: List[Chunk] = []
+
+    def build(
+        self,
+        chunks: List[Chunk],
+        cache: Optional["CacheManager"] = None,
+    ) -> None:
+        self.chunks = chunks
+        _log.info("FAISS disabled by FAISS_ENABLED=false; semantic index skipped.")
+
+    def search(self, *_args: Any, **_kwargs: Any) -> List[Tuple[float, Chunk]]:
+        return []
+
 
 class CrossEncoderReranker:
     """
@@ -775,7 +1068,11 @@ class CrossEncoderReranker:
     def _try_load(self, local_files_only: bool = False) -> None:
         try:
             from sentence_transformers import CrossEncoder
-            self._model = CrossEncoder(self.model_name, local_files_only=True)
+            self._model = CrossEncoder(
+                self.model_name,
+                local_files_only=True,
+                device=_model_device(),
+            )
             self.available = True
         except Exception:
             if local_files_only:
@@ -786,7 +1083,7 @@ class CrossEncoderReranker:
                 return
             try:
                 from sentence_transformers import CrossEncoder
-                self._model = CrossEncoder(self.model_name)
+                self._model = CrossEncoder(self.model_name, device=_model_device())
                 self.available = True
             except Exception:
                 _log.warning(
@@ -944,11 +1241,11 @@ class RRFFusion:
         self.k = k
 
     def fuse(self, ranked_lists: List[List[Chunk]]) -> List[Chunk]:
-        scores: Dict[int, float] = {}
-        chunk_by_id: Dict[int, Chunk] = {}
+        scores: Dict[str, float] = {}
+        chunk_by_id: Dict[str, Chunk] = {}
         for ranked in ranked_lists:
             for rank, chunk in enumerate(ranked, start=1):
-                cid = id(chunk)
+                cid = chunk.stable_id
                 scores[cid] = scores.get(cid, 0.0) + 1.0 / (self.k + rank)
                 chunk_by_id[cid] = chunk
         ordered = sorted(scores.items(), key=lambda x: x[1], reverse=True)
@@ -1077,7 +1374,19 @@ class Generator:
             _log.error("LLM call failed: %s", e)
             return self._format_context_only(query, chunks, calc_note=calc_note)
 
-        verification = self.verifier.verify(answer, chunks)
+        verification_chunks = list(chunks)
+        if calc_note.strip() and chunks:
+            first = chunks[0]
+            verification_chunks.append(Chunk(
+                company=first.company,
+                year=first.year,
+                doc_type="computed",
+                page=first.page,
+                section="Deterministic Calculation",
+                chunk_type="computed",
+                text=calc_note,
+            ))
+        verification = self.verifier.verify(answer, verification_chunks)
         if not verification["verified"]:
             answer += f"\n\nâš  {verification['warning']}"
         return answer
@@ -1086,7 +1395,8 @@ class Generator:
         """Build a context string from retrieved chunks, respecting max_context_chars."""
         parts: List[str] = []
         total = 0
-        for chunk in chunks:
+        ordered_chunks = sorted(chunks, key=lambda c: 0 if c.chunk_type == "table" else 1)
+        for chunk in ordered_chunks:
             header = (
                 f"[{chunk.company} {chunk.year} {chunk.doc_type} | "
                 f"{chunk.section} | Page {chunk.page} | {chunk.chunk_type}]"
@@ -1113,7 +1423,8 @@ class Generator:
         lines = [f"Query: {query}\n", "Retrieved Context:"]
         if calc_note.strip():
             lines.append(calc_note.strip())
-        for c in chunks:
+        ordered_chunks = sorted(chunks, key=lambda c: 0 if c.chunk_type == "table" else 1)
+        for c in ordered_chunks:
             snippet_limit = 1500
             lines.append(
                 f"\n[{c.company} {c.year} | {c.section} | p.{c.page}]\n"
@@ -1149,19 +1460,21 @@ class FinancialCalculator:
         (r"^\s*consolidated\s*$",                "revenue"),
         (r"total\s+net\s+sales",                 "revenue"),
         (r"net\s+sales",                         "revenue"),
-        (r"total\s+revenue",                     "revenue"),
-        (r"^\s*revenues?\s*$",                    "revenue"),
+        (r"^\s*total\s+revenue\b",               "revenue"),
+        (r"^\s*revenues?\s*$",                   "revenue"),
         (r"gross\s+profit",                      "gross_profit"),
         (r"cost\s+of\s+(?:goods\s+sold|revenue|sales)", "cogs"),
         (r"(?:total\s+)?operating\s+income",     "operating_income"),
         (r"(?:net\s+)?income(?:\s+attributable)?","net_income"),
+        (r"net\s+cash\s+provided\s+by\s+operating\s+activities", "operating_cash_flow"),
+        (r"purchases\s+of\s+property\s+and\s+equipment", "capex"),
         (r"research\s+(?:and\s+)?development",   "rd_expense"),
         (r"(?:total\s+)?operating\s+expenses",   "opex"),
         (r"total\s+assets",                      "total_assets"),
     ]
 
     def _extract_value_rows(
-        self, chunks: List[Chunk]
+        self, chunks: List[Chunk], year: Optional[int] = None
     ) -> Dict[str, List[List[float]]]:
         """Build a dict of canonical-name -> all matching numeric table rows."""
         result: Dict[str, List[List[float]]] = {}
@@ -1169,6 +1482,8 @@ class FinancialCalculator:
             pattern = re.compile(label_re, re.IGNORECASE)
             for c in chunks:
                 if c.chunk_type != "table":
+                    continue
+                if year is not None and c.year != year:
                     continue
                 for line in c.text.splitlines():
                     cells = [x.strip() for x in line.split("|")]
@@ -1248,6 +1563,13 @@ class FinancialCalculator:
         return round(numerator / denominator * 100, 2)
 
     @staticmethod
+    def _latest_two(row: List[float]) -> Optional[Tuple[float, float]]:
+        """Return (current, prior) from filing table rows ordered current first."""
+        if len(row) < 2:
+            return None
+        return row[0], row[1]
+
+    @staticmethod
     def _growth(new: float, old: float) -> Optional[float]:
         if old == 0:
             return None
@@ -1271,6 +1593,36 @@ class FinancialCalculator:
                         continue
         return None
 
+    @staticmethod
+    def _extract_percentage_after_label(
+        chunks: List[Chunk],
+        label_pattern: str,
+        year: Optional[int] = None,
+    ) -> Optional[List[float]]:
+        """Extract rows like 'Percentage of total revenue 17 % 16 % 17 %' after a label row."""
+        label_re = re.compile(label_pattern, re.IGNORECASE)
+        for c in chunks:
+            if c.chunk_type != "table":
+                continue
+            if year is not None and c.year != year:
+                continue
+            lines = [line.strip() for line in c.text.splitlines() if line.strip()]
+            for idx, line in enumerate(lines):
+                if not label_re.search(line):
+                    continue
+                for follow in lines[idx + 1:idx + 4]:
+                    if "percentage of total revenue" not in follow.lower():
+                        continue
+                    vals: List[float] = []
+                    for n in re.findall(r"[\d,]+(?:\.\d+)?", follow):
+                        try:
+                            vals.append(float(n.replace(",", "")))
+                        except ValueError:
+                            pass
+                    if vals:
+                        return vals
+        return None
+
     def try_compute(self, query: str, chunks: List[Chunk]) -> Optional[str]:
         """
         Attempt a deterministic calculation for the query.
@@ -1278,6 +1630,8 @@ class FinancialCalculator:
         """
         ql = query.lower()
         rows = self._extract_value_rows(chunks)
+        latest_year = max((c.year for c in chunks if c.year), default=None)
+        latest_rows = self._extract_value_rows(chunks, latest_year) if latest_year else rows
         employee_count = (
             self._extract_employee_count(chunks)
             if any(k in ql for k in ("employee", "employees", "headcount", "workforce"))
@@ -1337,6 +1691,26 @@ class FinancialCalculator:
                         f"COMPUTED: Operating Margin = {oi:,.0f} / {rv:,.0f} Ã— 100 = {pct}%"
                     )
 
+            if "improv" in ql or "profile" in ql or "fy2022" in ql:
+                oi_rows = [r for r in latest_rows.get("operating_income", []) if len(r) >= 2]
+                rv_rows = [r for r in latest_rows.get("revenue", []) if len(r) >= 2]
+                if oi_rows and rv_rows:
+                    oi_pair = self._latest_two(max(oi_rows, key=lambda r: r[0]))
+                    rv_pair = self._latest_two(max(rv_rows, key=lambda r: r[0]))
+                    if oi_pair and rv_pair:
+                        oi_cur, oi_prev = oi_pair
+                        rv_cur, rv_prev = rv_pair
+                        cur_margin = self._pct(oi_cur, rv_cur)
+                        prev_margin = self._pct(oi_prev, rv_prev)
+                        if cur_margin is not None and prev_margin is not None:
+                            delta = round(cur_margin - prev_margin, 2)
+                            direction = "declined" if delta < 0 else "improved"
+                            lines.append(
+                                f"COMPUTED: FY2022 Operating Margin {direction} vs FY2021 = "
+                                f"{cur_margin}% - {prev_margin}% = {delta} percentage points "
+                                f"({oi_cur:,.0f}/{rv_cur:,.0f} vs {oi_prev:,.0f}/{rv_prev:,.0f})"
+                            )
+
         # â”€â”€ Net margin â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         if any(k in ql for k in ("net margin", "net profit margin", "net income margin")):
             ni = self._current_total(rows.get("net_income", []))
@@ -1350,10 +1724,23 @@ class FinancialCalculator:
 
         # â”€â”€ R&D as % of revenue â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         if any(k in ql for k in ("r&d", "research and development", "research development")):
+            pct_row = self._extract_percentage_after_label(
+                chunks,
+                r"research\s+(?:and\s+)?development",
+                latest_year,
+            )
+            if pct_row and len(pct_row) >= 2 and any(k in ql for k in ("increase", "improv", "compared", "percentage", "percent", "%")):
+                cur_pct, prev_pct = pct_row[0], pct_row[1]
+                delta = round(cur_pct - prev_pct, 2)
+                direction = "increased" if delta > 0 else "declined" if delta < 0 else "was flat"
+                lines.append(
+                    f"COMPUTED: FY2022 R&D as % of Revenue {direction} vs FY2021 = "
+                    f"{cur_pct}% - {prev_pct}% = {delta} percentage points"
+                )
             if "percent" in ql or "%" in ql or "ratio" in ql or "margin" in ql:
                 rd = self._current_total(rows.get("rd_expense", []))
                 rv = self._current_total(rows.get("revenue", []))
-                if rd and rv:
+                if rd and rv and rd >= 100 and rv >= 1_000:
                     pct = self._pct(rd, rv)
                     if pct is not None:
                         lines.append(
@@ -1382,6 +1769,34 @@ class FinancialCalculator:
                         f"COMPUTED: Revenue Growth = ({new_rv:,.0f} âˆ’ {old_rv:,.0f}) "
                         f"/ {old_rv:,.0f} Ã— 100 = {g}%"
                     )
+
+        if "free cash flow" in ql or "fcf" in ql:
+            cfo_rows = [r for r in latest_rows.get("operating_cash_flow", []) if len(r) >= 2]
+            capex_rows = [r for r in latest_rows.get("capex", []) if len(r) >= 2]
+            ni_rows = [r for r in latest_rows.get("net_income", []) if len(r) >= 2]
+            if cfo_rows and capex_rows and ni_rows:
+                cfo_pair = self._latest_two(max(cfo_rows, key=lambda r: r[0]))
+                capex_pair = self._latest_two(max(capex_rows, key=lambda r: r[0]))
+                ni_pair = self._latest_two(max(ni_rows, key=lambda r: r[0]))
+                if cfo_pair and capex_pair and ni_pair:
+                    cfo_cur, cfo_prev = cfo_pair
+                    capex_cur, capex_prev = capex_pair
+                    ni_cur, ni_prev = ni_pair
+                    fcf_cur = cfo_cur - capex_cur
+                    fcf_prev = cfo_prev - capex_prev
+                    conv_cur = self._pct(fcf_cur, ni_cur)
+                    conv_prev = self._pct(fcf_prev, ni_prev)
+                    if conv_cur is not None and conv_prev is not None:
+                        delta = round(conv_cur - conv_prev, 2)
+                        direction = "improved" if delta > 0 else "declined"
+                        lines.append(
+                            f"COMPUTED: FY2022 FCF Conversion {direction} vs FY2021 = "
+                            f"{conv_cur}% - {conv_prev}% = {delta} percentage points; "
+                            f"FY2022 FCF = {cfo_cur:,.0f} - {capex_cur:,.0f} = {fcf_cur:,.0f}, "
+                            f"conversion = {fcf_cur:,.0f}/{ni_cur:,.0f}; "
+                            f"FY2021 FCF = {cfo_prev:,.0f} - {capex_prev:,.0f} = {fcf_prev:,.0f}, "
+                            f"conversion = {fcf_prev:,.0f}/{ni_prev:,.0f}"
+                        )
 
         if not lines:
             return None
@@ -1435,7 +1850,11 @@ class FinanceRAGEngine:
         # Per-(company, year) BM25 indexes for table chunks only (METRIC/RATIO)
         self._bm25_table: Dict[Tuple[str, int], BM25Index] = {}
 
-        self._faiss      = FAISSIndex(self.config.embed_model)
+        self._faiss      = (
+            FAISSIndex(self.config.embed_model)
+            if self.config.faiss_enabled
+            else DisabledFAISSIndex()
+        )
 
         # Persistent cache (chunks + FAISS) â€” lives in <pdfs_dir>/.cache/
         self._cache      = CacheManager(self.pdfs_dir / ".cache")
@@ -1632,7 +2051,7 @@ class FinanceRAGEngine:
         _log.info("Rebuilding FAISS index with new document (%s %s) ...", company, year or "?")
         self._faiss.build(all_faiss_chunks, cache=self._cache)
         _log.info(
-            "add_pdf complete: %s %s â€” %d page, %d table chunks added",
+            "add_pdf complete: %s %s - %d page, %d table chunks added",
             company, year or "?", len(page_chunks), len(table_chunks),
         )
 
@@ -1750,7 +2169,7 @@ class FinanceRAGEngine:
         # Retrieve candidates for every mentioned year. Interleave the per-year
         # lists so fallback reranking cannot let the first year crowd out later
         # years in comparison/growth questions.
-        seen_ids: Set[int] = set()
+        seen_ids: Set[str] = set()
         all_candidates: List[Chunk] = []
         per_year_candidates: List[List[Chunk]] = []
         for yr in years_to_query:
@@ -1764,7 +2183,7 @@ class FinanceRAGEngine:
                 if pos >= len(items):
                     continue
                 c = items[pos]
-                cid = id(c)
+                cid = c.stable_id
                 if cid not in seen_ids:
                     all_candidates.append(c)
                     seen_ids.add(cid)
@@ -1794,13 +2213,13 @@ class FinanceRAGEngine:
         if qtype not in (QueryType.METRIC, QueryType.RATIO, QueryType.COMPARISON) and not _CALC_RE.search(query):
             return selected
 
-        selected_ids = {id(c) for c in selected}
+        selected_ids = {c.stable_id for c in selected}
         extras: List[Chunk] = []
         for c in candidates:
-            if c.chunk_type != "table" or id(c) in selected_ids:
+            if c.chunk_type != "table" or c.stable_id in selected_ids:
                 continue
             extras.append(c)
-            selected_ids.add(id(c))
+            selected_ids.add(c.stable_id)
             if len(extras) >= max_extra_tables:
                 break
         return selected + extras
@@ -1839,11 +2258,11 @@ class FinanceRAGEngine:
             table_hits = self._bm25_table_retrieve(
                 expanded, company, year, section_filter, top_k * 4
             )
-            seen = {id(c) for c in candidates}
+            seen = {c.stable_id for c in candidates}
             for c in table_hits:
-                if id(c) not in seen:
+                if c.stable_id not in seen:
                     candidates.append(c)
-                    seen.add(id(c))
+                    seen.add(c.stable_id)
 
         # Fallback: if routing returned nothing, try the complementary index
         if not candidates:
@@ -1894,12 +2313,12 @@ class FinanceRAGEngine:
         if "cash flow" in ql or "operating activities" in ql:
             sub_queries += ["net cash provided operating activities", "cash flows operations"]
 
-        seen: Dict[int, Chunk] = {}
+        seen: Dict[str, Chunk] = {}
         per_q = max(3, top_k * 4)
         for sq in sub_queries:
             hits = self._bm25_retrieve(sq, company, year, section, per_q)
             for c in hits:
-                key = id(c)
+                key = c.stable_id
                 if key not in seen:
                     seen[key] = c
 
@@ -1980,7 +2399,10 @@ class FinanceRAGEngine:
         section: Optional[str],
         top_k:   int,
     ) -> List[Chunk]:
-        raw = self._faiss.search(query, top_k=top_k * 6)
+        search_k = top_k * 6
+        if company or year or section:
+            search_k = max(search_k, min(len(self._faiss.chunks), top_k * 40))
+        raw = self._faiss.search(query, top_k=search_k)
         filtered = self._filter_chunks(
             [c for _, c in raw], company, year, section
         )
@@ -2153,9 +2575,10 @@ def run_cli() -> None:
         format="%(asctime)s  %(levelname)-7s  %(message)s",
         datefmt="%H:%M:%S",
     )
+    _configure_third_party_logging()
 
     print("\n" + "=" * 60)
-    print("  Finance RAG System â€” Universal Financial PDF Edition")
+    print("  Finance RAG System - Universal Financial PDF Edition")
     print("  Drop any annual report PDF into pdfs/ and ask away")
     print("=" * 60)
     print("\nInitializing engine (may take a minute for first run) ...\n")
@@ -2246,9 +2669,9 @@ def run_cli() -> None:
             for key in list(cmp_companies) + ["COMPARISON"]:
                 answer = results.get(key, "")
                 label  = f"  {key} {cmp_year}" if key != "COMPARISON" else "  SIDE-BY-SIDE COMPARISON"
-                print(f"{'â”€' * 40}")
+                print(f"{'-' * 40}")
                 print(label)
-                print(f"{'â”€' * 40}")
+                print(f"{'-' * 40}")
                 print(answer)
                 print()
             continue

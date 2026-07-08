@@ -31,7 +31,12 @@ Set `.env`:
 ```text
 OPENAI_API_KEY=...
 OPENAI_MODEL=gpt-4.1-mini
+GROQ_API_KEY=...
+GROQ_MODEL=llama-3.3-70b-versatile
 ```
+
+OpenAI is the primary provider. Groq is the OpenAI-compatible fallback when
+OpenAI quota, rate limit, auth, or provider errors prevent completion.
 
 Run:
 

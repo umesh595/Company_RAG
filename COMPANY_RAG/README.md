@@ -44,7 +44,15 @@ Optional LLM setup:
 copy .env.example .env
 ```
 
-Then edit `.env` and set either `OPENAI_API_KEY` or `GROQ_API_KEY`.
+Then edit `.env`. If both keys are set, OpenAI is tried first and Groq is used
+as the fallback when OpenAI quota, rate limit, auth, or provider errors occur.
+
+```text
+OPENAI_API_KEY=...
+OPENAI_MODEL=gpt-4.1-mini
+GROQ_API_KEY=...
+GROQ_MODEL=llama-3.3-70b-versatile
+```
 
 ## Test Commands
 
